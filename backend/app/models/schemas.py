@@ -12,12 +12,20 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+# Upper bound on submitted source. Generous for algorithm exercises (a few hundred
+# lines) while keeping a single request from tying up the compiler.
+MAX_CODE_CHARS = 20_000
+
 
 class TraceRequest(BaseModel):
     """Incoming request: the user's source code plus an optional language hint."""
 
-    code: str = Field(..., min_length=1, description="Source code to trace.")
-    language: str = Field(default="java", description="Source language (currently 'java').")
+    code: str = Field(
+        ..., min_length=1, max_length=MAX_CODE_CHARS, description="Source code to trace."
+    )
+    language: str = Field(
+        default="java", max_length=16, description="Source language (currently 'java')."
+    )
 
 
 class TraceResponse(BaseModel):
@@ -46,7 +54,7 @@ class ExplainRequest(BaseModel):
     generic step explanation.
     """
 
-    code: str = Field(..., min_length=1)
+    code: str = Field(..., min_length=1, max_length=MAX_CODE_CHARS)
     step: dict[str, Any]
     prevStep: dict[str, Any] | None = None
     question: str | None = Field(default=None, max_length=500)

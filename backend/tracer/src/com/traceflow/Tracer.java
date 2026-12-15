@@ -41,6 +41,19 @@ public class Tracer {
     private static final int MAX_STEPS = 1500;
     private static final long DEADLINE_MS = 12_000;
 
+    /**
+     * JVM flags for the program being traced: a small heap so a runaway allocation
+     * fails fast with OutOfMemoryError instead of exhausting the host.
+     */
+    private static final String DEBUGGEE_JVM_OPTS = "-Xmx128m -XX:+UseSerialGC";
+
+    /**
+     * Program output kept per trace. Every step carries the output so far, so an
+     * unbounded print loop would otherwise multiply into a huge response.
+     */
+    private static final int MAX_STDOUT_CHARS = 10_000;
+    private static final String STDOUT_TRUNCATED = "\n[output truncated]\n";
+
     private static final List<String> LIBRARY_PREFIXES = List.of(
             "java.", "javax.", "jdk.", "sun.", "com.sun.", "module ");
 
@@ -138,7 +151,7 @@ public class Tracer {
         LaunchingConnector connector = Bootstrap.virtualMachineManager().defaultConnector();
         Map<String, Connector.Argument> cargs = connector.defaultArguments();
         cargs.get("main").setValue(className);
-        cargs.get("options").setValue("-cp " + quote(classpath.toString()));
+        cargs.get("options").setValue(DEBUGGEE_JVM_OPTS + " -cp " + quote(classpath.toString()));
 
         VirtualMachine vm = connector.launch(cargs);
 
@@ -167,7 +180,7 @@ public class Tracer {
                     if (event instanceof VMStartEvent start) {
                         installStepRequest(vm, start.thread());
                     } else if (event instanceof StepEvent step) {
-                        steps.add(snapshot(step, stdout.toString()));
+                        steps.add(snapshot(step, read(stdout)));
                         if (steps.size() >= MAX_STEPS) {
                             truncated = true;
                             connected = false;
@@ -194,7 +207,7 @@ public class Tracer {
         result.put("ok", true);
         result.put("className", className);
         result.put("steps", steps);
-        result.put("stdout", stdout.toString());
+        result.put("stdout", read(stdout));
         result.put("truncated", truncated);
         result.put("stepCount", steps.size());
         System.out.println(Json.write(result));
@@ -274,7 +287,14 @@ public class Tracer {
                 int c;
                 while ((c = r.read()) != -1) {
                     synchronized (sink) {
-                        sink.append((char) c);
+                        // Keep draining the stream past the cap so the debuggee never
+                        // blocks on a full pipe, but stop storing what it prints.
+                        if (sink.length() < MAX_STDOUT_CHARS) {
+                            sink.append((char) c);
+                            if (sink.length() == MAX_STDOUT_CHARS) {
+                                sink.append(STDOUT_TRUNCATED);
+                            }
+                        }
                     }
                 }
             } catch (IOException ignored) {
@@ -283,6 +303,13 @@ public class Tracer {
         t.setDaemon(true);
         t.start();
         return t;
+    }
+
+    /** Snapshot of captured output; the pump threads append to it concurrently. */
+    private static String read(StringBuilder sink) {
+        synchronized (sink) {
+            return sink.toString();
+        }
     }
 
     private static void joinQuietly(Thread t) {

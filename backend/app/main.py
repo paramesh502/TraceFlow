@@ -17,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core import explainer, tracer_runner
 from app.core.env import load_env
-from app.core.tracer_runner import TracerError
+from app.core.tracer_runner import TracerBusyError, TracerError
 
 # Load backend/.env (API keys, CORS) before anything reads the environment.
 load_env()
@@ -81,6 +81,11 @@ def trace(req: TraceRequest) -> TraceResponse:
         raise HTTPException(status_code=400, detail="Only 'java' is supported.")
     try:
         result = tracer_runner.run_trace(req.code)
+    except TracerBusyError as exc:
+        # Too many traces in flight; the client can retry shortly.
+        raise HTTPException(
+            status_code=429, detail=str(exc), headers={"Retry-After": "5"}
+        ) from exc
     except TracerError as exc:
         # Toolchain / infrastructure failure (not the user's fault).
         raise HTTPException(status_code=503, detail=str(exc)) from exc
