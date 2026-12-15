@@ -11,8 +11,10 @@ This module only orchestrates the process and surfaces clean errors.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -28,9 +30,31 @@ _MAIN_CLASS = "com.traceflow.Tracer"
 # whole subprocess some headroom on top of that.
 _SUBPROCESS_TIMEOUT_S = 25
 
+# Heap for the tracer JVM itself (it holds the whole trace in memory before
+# printing it). The debuggee JVM gets its own limits inside Tracer.java.
+_TRACER_JVM_OPTS = ["-Xmx256m", "-XX:+UseSerialGC"]
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, default)))
+    except ValueError:
+        return default
+
+
+# Each trace starts two JVMs, so cap how many run at once. Requests beyond the cap
+# wait briefly, then get a "busy" error instead of piling up and exhausting memory.
+_MAX_CONCURRENT = _int_env("TRACEFLOW_MAX_CONCURRENT_TRACES", 2)
+_QUEUE_WAIT_S = 10
+_slots = threading.BoundedSemaphore(_MAX_CONCURRENT)
+
 
 class TracerError(RuntimeError):
     """Raised when the tracer cannot run (toolchain/infra problem, not user code)."""
+
+
+class TracerBusyError(TracerError):
+    """Raised when every trace slot is in use; the client should retry later."""
 
 
 def _require(tool: str) -> str:
@@ -81,9 +105,12 @@ def run_trace(code: str) -> dict[str, Any]:
     build_dir = ensure_compiled()
     java = _require("java")
 
+    if not _slots.acquire(timeout=_QUEUE_WAIT_S):
+        raise TracerBusyError("The tracer is busy. Please try again in a few seconds.")
     try:
         result = subprocess.run(
-            [java, "--add-modules", "jdk.jdi", "-cp", str(build_dir), _MAIN_CLASS],
+            [java, *_TRACER_JVM_OPTS, "--add-modules", "jdk.jdi",
+             "-cp", str(build_dir), _MAIN_CLASS],
             input=code,
             capture_output=True,
             text=True,
@@ -91,6 +118,8 @@ def run_trace(code: str) -> dict[str, Any]:
         )
     except subprocess.TimeoutExpired as exc:
         raise TracerError("Tracing timed out.") from exc
+    finally:
+        _slots.release()
 
     if not result.stdout.strip():
         raise TracerError(
