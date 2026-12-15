@@ -56,24 +56,30 @@ javac --add-modules jdk.jdi -d build src/com/traceflow/*.java
 ## Test
 
 ```bash
-PYTHONPATH=. python tests/test_tracer.py   # requires a JDK
+pip install -r requirements-dev.txt
+pytest            # test_api.py needs no JDK; test_tracer.py does
 ```
 
 ## Endpoints
 
 - `POST /api/trace` — `{code, language}` → execution trace (see root README for
   the full response shape). `ok: false` with `stage`/`error` for compile/runtime
-  problems in the user's code; HTTP 503 for toolchain failures (no JDK, etc.).
+  problems in the user's code; HTTP 422 for code over 20,000 characters; HTTP 429
+  when all trace slots are busy; HTTP 503 for toolchain failures (no JDK, etc.).
 - `GET /health` — liveness.
 
 ## Configuration
 
 - `TRACEFLOW_CORS_ORIGINS` — comma-separated extra allowed origins for the
   deployed frontend. Any `localhost` port is always allowed in development.
+- `TRACEFLOW_MAX_CONCURRENT_TRACES` — how many traces may run at once
+  (default 2; each trace starts two JVMs).
 
 ## Security
 
-This service compiles and runs arbitrary user-submitted Java. The step/time
-bounds are safety rails, **not** a security sandbox. Before exposing it publicly,
+This service compiles and runs arbitrary user-submitted Java. Source size, steps,
+wall-clock time, heap, captured output and concurrency are all bounded (see
+"Security model" in the root README), but those are resource limits, **not** a
+security sandbox. Before exposing it publicly,
 run it in an isolated container with no outbound network and tight resource
 limits.
