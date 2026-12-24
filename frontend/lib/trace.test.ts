@@ -49,6 +49,13 @@ describe("expandTrace", () => {
     ]);
   });
 
+  it("carries static fields forward until they change", () => {
+    const step = { line: 1, method: "main", frames: [], framesKept: 0, heapChanged: {}, stdoutLength: 0 };
+    const count = (n: number) => [{ className: "Main", fields: { count: int(n) } }];
+    const trace = expandTrace(wire([step, { ...step, statics: count(1) }, step, { ...step, statics: count(2) }]));
+    assert.deepEqual(trace.steps.map((s) => s.statics), [[], count(1), count(1), count(2)]);
+  });
+
   it("cuts output to what had been printed by each step", () => {
     assert.deepEqual(steps.map((s) => s.stdout), ["", "a\n", "a\nb\n"]);
   });
