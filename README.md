@@ -1,5 +1,7 @@
 # TraceFlow
 
+[![CI](https://github.com/paramesh502/TraceFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/paramesh502/TraceFlow/actions/workflows/ci.yml)
+
 **▶ Live demo: https://trace-flow-olive.vercel.app**
 
 ![TraceFlow tracing Two Sum step by step](docs/screenshot.png)
@@ -199,9 +201,10 @@ uvicorn app.main:app --reload --port 8000
 The Java tracer is compiled automatically on first run (and recompiled when its
 sources change). Interactive API docs at `http://localhost:8000/docs`.
 
-Run the tracer tests (needs a JDK):
+Run the backend tests (the tracer tests need a JDK):
 ```bash
-PYTHONPATH=. python tests/test_tracer.py
+pip install -r requirements-dev.txt
+pytest
 ```
 
 ### 2. Frontend
@@ -237,11 +240,42 @@ a JRE — `javac` and `jdk.jdi` are required). A ready container lives at
 
 Set `TRACEFLOW_CORS_ORIGINS` to your deployed frontend URL on whichever host you use.
 
-> **Security note:** the backend executes arbitrary user Java. The tracer bounds
-> steps and wall-clock time, but for a public deployment you should additionally
-> sandbox it (a locked-down container, a Java SecurityManager/policy or a
-> seccomp/gVisor-style runtime, no outbound network). This is the main hardening
-> task before going fully public.
+---
+
+## Security model
+
+The backend compiles and runs **arbitrary user-submitted Java**. Built-in limits:
+
+| Limit | Value | Where |
+| ----- | ----- | ----- |
+| Source size | 20,000 characters (HTTP 422 above that) | `app/models/schemas.py` |
+| Steps / wall clock | 1,500 steps / 12 s per trace | `Tracer.java` |
+| Traced program heap | `-Xmx128m` (runaway allocation ends in `OutOfMemoryError`) | `Tracer.java` |
+| Captured output | 10,000 characters, then `[output truncated]` | `Tracer.java` |
+| Tracer JVM heap | `-Xmx256m` | `tracer_runner.py` |
+| Concurrent traces | 2 by default (`TRACEFLOW_MAX_CONCURRENT_TRACES`); extra requests wait up to 10 s, then get HTTP 429 | `tracer_runner.py` |
+
+These limits contain resource exhaustion. They are **not** isolation: the traced
+program can still read files and open network connections as the server user.
+(The Java SecurityManager is gone as of JDK 24, so isolation has to come from
+the runtime.) For a public deployment, run the backend in a container with no
+outbound network, a read-only filesystem except `/tmp`, and CPU/memory limits
+(for example gVisor, or a platform that offers those controls).
+
+---
+
+## Testing and CI
+
+```bash
+cd backend && pip install -r requirements-dev.txt && pytest   # API + tracer tests
+cd frontend && npx tsc --noEmit && npm run build               # type-check + build
+```
+
+`test_api.py` covers the HTTP contract (validation, 429/503 mapping) with the
+tracer stubbed. `test_tracer.py` runs real Java through the JDI tracer: HashMap
+state, recursion depth, compile errors, the output cap, the heap limit and the
+concurrency cap. GitHub Actions runs both jobs on every push and pull request
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ---
 
