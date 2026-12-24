@@ -44,6 +44,23 @@ def test_successful_trace_is_forwarded(monkeypatch: pytest.MonkeyPatch):
     assert res.json()["stdout"] == "hi\n"
 
 
+def test_exception_and_truncation_reason_are_forwarded(monkeypatch: pytest.MonkeyPatch):
+    exc = {"type": "ArithmeticException", "message": "/ by zero", "line": 3}
+    fake = {"ok": True, "truncated": True, "truncatedReason": "time", "exception": exc}
+    monkeypatch.setattr(tracer_runner, "run_trace", lambda code: fake)
+    body = client.post("/api/trace", json={"code": VALID}).json()
+    assert body["exception"] == exc
+    assert body["truncatedReason"] == "time"
+
+
+def test_large_responses_are_compressed(monkeypatch: pytest.MonkeyPatch):
+    fake = {"ok": True, "stdout": "x" * 5_000}
+    monkeypatch.setattr(tracer_runner, "run_trace", lambda code: fake)
+    res = client.post("/api/trace", json={"code": VALID}, headers={"Accept-Encoding": "gzip"})
+    assert res.headers["content-encoding"] == "gzip"
+    assert res.json()["stdout"] == "x" * 5_000
+
+
 def test_busy_tracer_returns_429(monkeypatch: pytest.MonkeyPatch):
     def busy(code: str):
         raise tracer_runner.TracerBusyError("busy")
