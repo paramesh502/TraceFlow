@@ -1,10 +1,14 @@
 """Integration tests for the Java execution tracer.
 
-These require a JDK (java + javac) on PATH. Run standalone:
-    PYTHONPATH=. python tests/test_tracer.py
+These require a JDK (java + javac) on PATH. Run from backend/:
+    PYTHONPATH=. pytest tests/test_tracer.py
 """
 
 from __future__ import annotations
+
+import threading
+
+import pytest
 
 from app.core import tracer_runner
 
@@ -50,6 +54,24 @@ public class Broken {
 """
 
 
+NOISY = """
+public class Noisy {
+    public static void main(String[] args) {
+        for (int i = 0; i < 200000; i++) System.out.println("line " + i);
+    }
+}
+"""
+
+HUNGRY = """
+public class Hungry {
+    public static void main(String[] args) {
+        long[] big = new long[100_000_000];
+        System.out.println(big.length);
+    }
+}
+"""
+
+
 def test_two_sum_traces_with_map():
     res = tracer_runner.run_trace(TWO_SUM)
     assert res["ok"] is True
@@ -81,9 +103,24 @@ def test_compile_error_is_reported():
     assert "line" in res["error"].lower()
 
 
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"PASS {name}")
-    print("All tracer tests passed.")
+def test_runaway_output_is_capped():
+    res = tracer_runner.run_trace(NOISY)
+    assert res["ok"] is True
+    assert len(res["stdout"]) < 11_000
+    assert res["stdout"].endswith("[output truncated]\n")
+    assert all(len(s["stdout"]) < 11_000 for s in res["steps"])
+
+
+def test_debuggee_heap_is_limited():
+    # 800 MB allocation must hit the debuggee's -Xmx128m, not the host's memory.
+    res = tracer_runner.run_trace(HUNGRY)
+    assert "OutOfMemoryError" in res["stdout"]
+
+
+def test_full_slots_raise_busy(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(tracer_runner, "_slots", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(tracer_runner, "_QUEUE_WAIT_S", 0.1)
+    tracer_runner._slots.acquire()  # simulate a trace already running
+    with pytest.raises(tracer_runner.TracerBusyError):
+        tracer_runner.run_trace(TWO_SUM)
+
