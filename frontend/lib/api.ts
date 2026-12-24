@@ -1,5 +1,6 @@
 /** Thin client for the TraceFlow backend. */
 
+import { errorDetail, expandTrace, type WireTrace } from "./trace";
 import type { ExplainResponse, Step, TraceResponse } from "./types";
 
 const API_BASE =
@@ -35,14 +36,14 @@ export async function trace(
     let detail = `Request failed (${res.status}).`;
     try {
       const body = await res.json();
-      if (body?.detail) detail = body.detail;
+      detail = errorDetail(body?.detail) ?? detail;
     } catch {
       /* ignore non-JSON error bodies */
     }
     throw new ApiError(detail, res.status);
   }
 
-  return (await res.json()) as TraceResponse;
+  return expandTrace((await res.json()) as WireTrace);
 }
 
 /** Ask the backend to explain a trace step, or answer a question about it. */
