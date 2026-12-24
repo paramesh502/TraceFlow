@@ -13,7 +13,7 @@ export function Header() {
         </div>
       </div>
       <a
-        href="https://github.com"
+        href="https://github.com/paramesh502/TraceFlow#readme"
         target="_blank"
         rel="noreferrer"
         className="rounded-md border border-surface-border px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-accent hover:text-white"

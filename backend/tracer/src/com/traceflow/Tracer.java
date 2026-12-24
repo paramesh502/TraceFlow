@@ -78,48 +78,27 @@ public class Tracer {
     }
 
     private static void run(String source) throws Exception {
-        Prepared prepared = prepareSource(source);
+        SourceFile file = SourceFile.of(source);
 
         Path workDir = Files.createTempDirectory("traceflow-trace");
         try {
-            Path javaFile = workDir.resolve(prepared.className + ".java");
-            Files.writeString(javaFile, prepared.source, StandardCharsets.UTF_8);
+            Path javaFile = workDir.resolve(file.fileName() + ".java");
+            Files.writeString(javaFile, file.source(), StandardCharsets.UTF_8);
 
             String compileError = compile(javaFile, workDir);
             if (compileError != null) {
                 emitError(compileError, "compile");
                 return;
             }
-            trace(prepared.className, workDir);
+            if (file.mainClass() == null) {
+                emitError("No main method found. Add a class with "
+                        + "public static void main(String[] args) that calls your code.", "input");
+                return;
+            }
+            trace(file.mainClass(), workDir);
         } finally {
             deleteRecursively(workDir);
         }
-    }
-
-    // ---- Source preparation ----
-
-    private record Prepared(String className, String source) {}
-
-    private static final Pattern PUBLIC_CLASS =
-            Pattern.compile("public\\s+(?:final\\s+|abstract\\s+)?class\\s+(\\w+)");
-    private static final Pattern ANY_CLASS =
-            Pattern.compile("\\bclass\\s+(\\w+)");
-
-    private static Prepared prepareSource(String source) {
-        Matcher pub = PUBLIC_CLASS.matcher(source);
-        if (pub.find()) {
-            return new Prepared(pub.group(1), source);
-        }
-        Matcher any = ANY_CLASS.matcher(source);
-        if (any.find()) {
-            return new Prepared(any.group(1), source);
-        }
-        // No class at all: wrap the snippet in a Main class with a main method.
-        String wrapped = "public class Main {\n"
-                + "    public static void main(String[] args) {\n"
-                + source + "\n"
-                + "    }\n}\n";
-        return new Prepared("Main", wrapped);
     }
 
     // ---- Compilation ----
@@ -167,6 +146,7 @@ public class Tracer {
         Thread errPump = pump(vm.process().getErrorStream(), stdout);
 
         StepRecorder recorder = new StepRecorder();
+        StaticFields statics = new StaticFields(vm, classpath);
         String truncatedReason = null;
         ExceptionInfo uncaught = null;
         long deadline = System.currentTimeMillis() + DEADLINE_MS;
@@ -191,7 +171,7 @@ public class Tracer {
                     } else if (event instanceof ExceptionEvent ex) {
                         uncaught = describe(ex);
                     } else if (event instanceof StepEvent step) {
-                        record(recorder, step, length(stdout));
+                        record(recorder, statics, step, length(stdout));
                         if (recorder.size() >= MAX_STEPS || recorder.isFull()) {
                             truncatedReason = recorder.isFull() ? "size" : "steps";
                             connected = false;
@@ -217,7 +197,7 @@ public class Tracer {
         String output = read(stdout);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("ok", true);
-        result.put("className", className);
+        result.put("className", simpleName(className));
         result.put("steps", recorder.steps());
         result.put("stdout", output);
         result.put("truncated", truncatedReason != null);
@@ -293,14 +273,18 @@ public class Tracer {
         return process.waitFor(2, TimeUnit.SECONDS) && process.exitValue() != 0;
     }
 
-    private static void record(StepRecorder recorder, StepEvent step, int stdoutLength) throws Exception {
+    private static void record(StepRecorder recorder, StaticFields statics, StepEvent step,
+                               int stdoutLength) throws Exception {
+        // The JVM's glue class for a lambda has no source line; its body does.
+        if (isLambdaGlue(step.location().declaringType().name())) return;
+
         Serializer ser = new Serializer();
         ThreadReference thread = step.thread();
 
         List<Object> frames = new ArrayList<>();
         for (StackFrame frame : thread.frames()) {
             String declType = frame.location().declaringType().name();
-            if (isLibrary(declType)) continue; // only user frames
+            if (isLibrary(declType) || isLambdaGlue(declType)) continue; // only user frames
 
             Map<String, Object> fi = new LinkedHashMap<>();
             fi.put("className", simpleName(declType));
@@ -323,8 +307,9 @@ public class Tracer {
             frames.add(fi);
         }
 
+        List<Object> staticFields = statics.read(ser, thread);
         recorder.add(step.location().lineNumber(), step.location().method().name(),
-                frames, ser.heapForJson(), stdoutLength);
+                frames, staticFields, ser.heapForJson(), stdoutLength);
     }
 
     // ---- helpers ----
@@ -336,7 +321,7 @@ public class Tracer {
         return false;
     }
 
-    private static String simpleName(String binary) {
+    static String simpleName(String binary) {
         int dot = binary.lastIndexOf('.');
         String s = dot >= 0 ? binary.substring(dot + 1) : binary;
         return s.replace('$', '.');
@@ -377,6 +362,10 @@ public class Tracer {
         synchronized (sink) {
             return sink.length();
         }
+    }
+
+    private static boolean isLambdaGlue(String className) {
+        return className.contains("$$Lambda");
     }
 
     private static void joinQuietly(Thread t) {

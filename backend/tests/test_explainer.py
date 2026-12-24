@@ -75,3 +75,12 @@ if __name__ == "__main__":
             fn()
             print(f"PASS {name}")
     print("All explainer tests passed.")
+
+
+def test_render_state_includes_static_fields():
+    step = {
+        "heap": {},
+        "frames": [{"className": "Main", "method": "main", "line": 3, "locals": {}}],
+        "statics": [{"className": "Main", "fields": {"count": {"kind": "prim", "type": "int", "value": 2}}}],
+    }
+    assert "static fields of Main: count=2" in fmt.render_state(step)

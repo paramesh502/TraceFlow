@@ -15,6 +15,7 @@ import java.util.Map;
  *   heapRemoved   ids that are no longer reachable (omitted when empty)
  *   frames        frames that differ from the previous step, top frame first
  *   framesKept    number of bottom frames carried over unchanged
+ *   statics       static fields per class, only when they differ (then in full)
  *   stdoutLength  how much of the trace-level stdout had been printed
  *
  * {@code frontend/lib/trace.ts} rebuilds full steps from this.
@@ -30,9 +31,11 @@ final class StepRecorder {
     private final List<Object> steps = new ArrayList<>();
     private Map<String, Object> prevHeap = Map.of();
     private List<Object> prevFrames = List.of();
+    private List<Object> prevStatics = List.of();
     private int storedValues = 0;
 
-    void add(int line, String method, List<Object> frames, Map<String, Object> heap, int stdoutLength) {
+    void add(int line, String method, List<Object> frames, List<Object> statics,
+             Map<String, Object> heap, int stdoutLength) {
         Map<String, Object> changed = new LinkedHashMap<>();
         for (Map.Entry<String, Object> e : heap.entrySet()) {
             if (!e.getValue().equals(prevHeap.get(e.getKey()))) {
@@ -53,12 +56,17 @@ final class StepRecorder {
         step.put("framesKept", kept);
         step.put("heapChanged", changed);
         if (!removed.isEmpty()) step.put("heapRemoved", removed);
+        if (!statics.equals(prevStatics)) {
+            step.put("statics", statics);
+            storedValues += countMaps(statics);
+        }
         step.put("stdoutLength", stdoutLength);
         steps.add(step);
 
         storedValues += countMaps(newFrames) + countMaps(changed) + removed.size();
         prevHeap = heap;
         prevFrames = frames;
+        prevStatics = statics;
     }
 
     List<Object> steps() {
