@@ -131,6 +131,7 @@ def full_steps(res: dict) -> list[dict]:
     """Rebuild complete steps from the compact format, like frontend/lib/trace.ts."""
     heap: dict = {}
     frames: list = []
+    statics: list = []
     steps = []
     for s in res["steps"]:
         heap = {**heap, **s["heapChanged"]}
@@ -138,9 +139,45 @@ def full_steps(res: dict) -> list[dict]:
             del heap[obj_id]
         kept = s["framesKept"]
         frames = s["frames"] + frames[len(frames) - kept:]
-        stdout = res["stdout"][: s["stdoutLength"]]
-        steps.append({"line": s["line"], "frames": frames, "heap": heap, "stdout": stdout})
+        statics = s.get("statics", statics)
+        steps.append({
+            "line": s["line"],
+            "frames": frames,
+            "statics": statics,
+            "heap": heap,
+            "stdout": res["stdout"][: s["stdoutLength"]],
+        })
     return steps
+
+
+def main_program(body: str, members: str = "") -> str:
+    """A Main class with one statement per line, starting at line 4."""
+    return (
+        f"import java.util.*;\npublic class Main {{ {members}\n"
+        f"public static void main(String[] args) {{\n{body}\n}}\n}}"
+    )
+
+
+def plain(value: dict, heap: dict):
+    """Turn a traced value into the equivalent Python value."""
+    if value["kind"] == "prim":
+        return value["value"]
+    obj = heap[str(value["id"])]
+    if obj["kind"] == "prim":
+        return obj["value"]
+    if obj["kind"] == "map":
+        return [(plain(k, heap), plain(v, heap)) for k, v in obj["entries"]]
+    if obj["kind"] == "object":
+        return {name: plain(v, heap) for name, v in obj["fields"].items()}
+    return [plain(e, heap) for e in obj["elements"]]
+
+
+def final_locals(code: str) -> dict:
+    """Trace the code and return main's variables at the last step."""
+    res = tracer_runner.run_trace(code)
+    assert res["ok"] is True, res
+    last = full_steps(res)[-1]
+    return {name: plain(v, last["heap"]) for name, v in last["frames"][-1]["locals"].items()}
 
 
 def test_two_sum_traces_with_map():
@@ -248,3 +285,112 @@ def test_full_slots_raise_busy(monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(tracer_runner.TracerBusyError):
         tracer_runner.run_trace(TWO_SUM)
 
+
+
+def test_queue_and_sorted_collections():
+    found = final_locals(main_program("""
+ArrayDeque<Integer> q = new ArrayDeque<>();
+for (int i = 0; i < 20; i++) { q.offer(i); if (i > 2) q.poll(); }
+q.push(99);
+TreeMap<String, Integer> sorted = new TreeMap<>(Map.of("b", 2, "c", 3, "a", 1));
+TreeSet<Integer> set = new TreeSet<>(List.of(5, 1, 3));
+""".strip()))
+    assert found["q"] == [99, 17, 18, 19]  # wrapped around its circular buffer
+    assert found["sorted"] == [("a", 1), ("b", 2), ("c", 3)]
+    assert found["set"] == [1, 3, 5]
+
+
+def test_linked_hash_map_keeps_insertion_order():
+    found = final_locals(main_program("""
+Map<String, Integer> map = new LinkedHashMap<>();
+map.put("zeta", 1);
+map.put("alpha", 2);
+Set<String> keys = new LinkedHashSet<>(map.keySet());
+""".strip()))
+    assert found["map"] == [("zeta", 1), ("alpha", 2)]
+    assert found["keys"] == ["zeta", "alpha"]
+
+
+def test_immutable_collections():
+    found = final_locals(main_program("""
+List<Integer> none = List.of(), one = List.of(1), two = List.of(1, 2), three = List.of(1, 2, 3);
+List<Integer> fixed = Arrays.asList(4, null);
+Set<Integer> set = Set.of(7);
+Map<String, Integer> map = Map.of("k", 1);
+""".strip()))
+    assert [found[n] for n in ("none", "one", "two", "three")] == [[], [1], [1, 2], [1, 2, 3]]
+    assert found["fixed"] == [4, None]
+    assert found["set"] == [7]
+    assert found["map"] == [("k", 1)]
+
+
+def test_builders_entries_enums_and_exceptions():
+    found = final_locals(main_program("""
+StringBuilder ascii = new StringBuilder("hi"), hindi = new StringBuilder("\u0928\u092e");
+Map.Entry<String, Integer> entry = new HashMap<>(Map.of("a", 1)).entrySet().iterator().next();
+Color color = Color.RED;
+Exception error = new IllegalStateException("boom");
+Scanner in = new Scanner(System.in);
+""".strip(), members="enum Color { RED, BLUE }"))
+    assert found["ascii"] == "hi"
+    assert found["hindi"] == "\u0928\u092e"
+    assert found["entry"] == {"key": "a", "value": 1}
+    assert found["color"] == "RED"
+    assert found["error"] == {"message": "boom"}  # no JVM internals
+    assert found["in"] == {}
+
+
+def test_static_fields_are_traced():
+    code = main_program(
+        "count = 3;\nmemo[1] = 7;\nint end = 1;",
+        members="static int count = 1; static int[] memo = new int[2]; enum Color { RED }",
+    )
+    seen = []
+    for step in full_steps(tracer_runner.run_trace(code)):
+        for cls in step["statics"]:
+            fields = {n: plain(v, step["heap"]) for n, v in cls["fields"].items()}
+            if (cls["className"], fields) not in seen:
+                seen.append((cls["className"], fields))
+    # The enum's own constants are not listed as static fields.
+    assert {name for name, _ in seen} == {"Main"}
+    assert [f for _, f in seen][-3:] == [
+        {"count": 1, "memo": [0, 0]},
+        {"count": 3, "memo": [0, 0]},
+        {"count": 3, "memo": [0, 7]},
+    ]
+
+
+def test_lambda_steps_have_real_lines():
+    code = main_program("Integer[] a = {3, 1, 2};\nArrays.sort(a, (p, q) -> q - p);\nint end = 1;")
+    steps = full_steps(tracer_runner.run_trace(code))
+    assert all(f["line"] > 0 for s in steps for f in s["frames"])
+    assert final_locals(code)["a"] == [3, 2, 1]
+
+
+@pytest.mark.parametrize(
+    ("code", "main_class"),
+    [
+        ("class Node { int v; }\nclass App { public static void main(String[] a) { int x = 1; } }", "App"),
+        ("// my class demo {\nclass App { public static void main(String[] a) { int x = 1; } }", "App"),
+        ("package com.demo;\npublic class App { public static void main(String[] a) { int x = 1; } }", "App"),
+        ("class A { static String s = \"class B {\"; public static void main(String... a) { int x = 1; } }", "A"),
+    ],
+)
+def test_main_class_is_found(code: str, main_class: str):
+    res = tracer_runner.run_trace(code)
+    assert res["ok"] is True, res
+    assert res["className"] == main_class
+    assert res["stepCount"] > 0
+
+
+def test_missing_main_is_explained():
+    res = tracer_runner.run_trace("class Solution { int f(int x) { return x; } }")
+    assert res["ok"] is False
+    assert "No main method found" in res["error"]
+
+
+def test_snippet_without_a_class_keeps_its_line_numbers():
+    res = tracer_runner.run_trace("import java.util.*;\nList<Integer> l = new ArrayList<>();\nl.add(1);")
+    assert [s["line"] for s in res["steps"]][:2] == [2, 3]
+    broken = tracer_runner.run_trace("int x = 1;\nint y = ;")
+    assert "line 2" in broken["error"]
