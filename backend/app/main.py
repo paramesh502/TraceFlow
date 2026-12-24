@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from app.core import explainer, tracer_runner
 from app.core.env import load_env
@@ -57,6 +58,9 @@ def _allowed_origins() -> list[str]:
 
 
 _LOCALHOST_RE = r"https?://(localhost|127\.0\.0\.1)(:\d+)?"
+
+# Traces are repetitive JSON, so they compress very well.
+app.add_middleware(GZipMiddleware, minimum_size=1_000, compresslevel=5)
 
 app.add_middleware(
     CORSMiddleware,

@@ -12,6 +12,7 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -27,13 +28,16 @@ import java.util.regex.Pattern;
  *   "ok": true,
  *   "className": "TwoSum",
  *   "steps": [
- *     { "line": 12, "method": "twoSum", "stdout": "...",
+ *     { "line": 12, "method": "twoSum", "stdoutLength": 0,
  *       "frames": [ { "method","className","line","locals": {name: value} } ],
- *       "heap": { "<id>": <object> } }
+ *       "framesKept": 1,
+ *       "heapChanged": { "<id>": <object> } }
  *   ],
  *   "stdout": "full program output",
- *   "truncated": false
+ *   "truncated": false,            // true adds "truncatedReason": steps|time|size
+ *   "exception": { "type", "message", "line" }   // only if one ended the program
  * }
+ * Steps hold only what changed since the previous one; see {@link StepRecorder}.
  * On failure: { "ok": false, "error": "...", "stage": "compile|run" }
  */
 public class Tracer {
@@ -48,8 +52,8 @@ public class Tracer {
     private static final String DEBUGGEE_JVM_OPTS = "-Xmx128m -XX:+UseSerialGC";
 
     /**
-     * Program output kept per trace. Every step carries the output so far, so an
-     * unbounded print loop would otherwise multiply into a huge response.
+     * Program output kept per trace, so an unbounded print loop can't grow the
+     * response without limit.
      */
     private static final int MAX_STDOUT_CHARS = 10_000;
     private static final String STDOUT_TRUNCATED = "\n[output truncated]\n";
@@ -65,6 +69,9 @@ public class Tracer {
                 return;
             }
             run(source);
+        } catch (OutOfMemoryError e) {
+            emitError("This program's state is too large to trace. "
+                    + "Try a smaller input.", "limit");
         } catch (Throwable t) {
             emitError("Tracer failure: " + t, "internal");
         }
@@ -159,8 +166,9 @@ public class Tracer {
         Thread outPump = pump(vm.process().getInputStream(), stdout);
         Thread errPump = pump(vm.process().getErrorStream(), stdout);
 
-        List<Object> steps = new ArrayList<>();
-        boolean truncated = false;
+        StepRecorder recorder = new StepRecorder();
+        String truncatedReason = null;
+        ExceptionInfo uncaught = null;
         long deadline = System.currentTimeMillis() + DEADLINE_MS;
 
         EventQueue queue = vm.eventQueue();
@@ -171,7 +179,7 @@ public class Tracer {
                 EventSet set = queue.remove(500);
                 if (set == null) {
                     if (System.currentTimeMillis() > deadline) {
-                        truncated = true;
+                        truncatedReason = "time";
                         break;
                     }
                     continue;
@@ -179,10 +187,13 @@ public class Tracer {
                 for (Event event : set) {
                     if (event instanceof VMStartEvent start) {
                         installStepRequest(vm, start.thread());
+                        installUncaughtExceptionRequest(vm);
+                    } else if (event instanceof ExceptionEvent ex) {
+                        uncaught = describe(ex);
                     } else if (event instanceof StepEvent step) {
-                        steps.add(snapshot(step, read(stdout)));
-                        if (steps.size() >= MAX_STEPS) {
-                            truncated = true;
+                        record(recorder, step, length(stdout));
+                        if (recorder.size() >= MAX_STEPS || recorder.isFull()) {
+                            truncatedReason = recorder.isFull() ? "size" : "steps";
                             connected = false;
                             break loop;
                         }
@@ -192,7 +203,7 @@ public class Tracer {
                     }
                 }
                 if (System.currentTimeMillis() > deadline) {
-                    truncated = true;
+                    truncatedReason = "time";
                     break;
                 }
                 set.resume();
@@ -203,13 +214,19 @@ public class Tracer {
             joinQuietly(errPump);
         }
 
+        String output = read(stdout);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("ok", true);
         result.put("className", className);
-        result.put("steps", steps);
-        result.put("stdout", read(stdout));
-        result.put("truncated", truncated);
-        result.put("stepCount", steps.size());
+        result.put("steps", recorder.steps());
+        result.put("stdout", output);
+        result.put("truncated", truncatedReason != null);
+        if (truncatedReason != null) {
+            result.put("truncatedReason", truncatedReason);
+        } else if (uncaught != null && exitedWithError(vm.process())) {
+            result.put("exception", uncaught.toJson(output));
+        }
+        result.put("stepCount", recorder.size());
         System.out.println(Json.write(result));
     }
 
@@ -226,13 +243,59 @@ public class Tracer {
         req.enable();
     }
 
-    private static Map<String, Object> snapshot(StepEvent step, String stdoutSoFar) throws Exception {
+    // ---- Uncaught exceptions ----
+
+    private record ExceptionInfo(String typeName, String message, int line) {
+        Map<String, Object> toJson(String output) {
+            String text = message;
+            if (text == null) {
+                // The JVM computes some messages (e.g. for NullPointerException) only
+                // when the stack trace is printed, so take those from the output.
+                Matcher m = Pattern.compile("(?m)^Exception in thread \"[^\"]*\" "
+                        + Pattern.quote(typeName) + ": (.*)$").matcher(output);
+                if (m.find()) text = m.group(1).trim();
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("type", simpleName(typeName));
+            out.put("message", text);
+            out.put("line", line > 0 ? line : null);
+            return out;
+        }
+    }
+
+    private static void installUncaughtExceptionRequest(VirtualMachine vm) {
+        var req = vm.eventRequestManager().createExceptionRequest(null, false, true);
+        req.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
+        req.enable();
+    }
+
+    private static ExceptionInfo describe(ExceptionEvent event) throws Exception {
+        ObjectReference ex = event.exception();
+        Field messageField = ex.referenceType().fieldByName("detailMessage");
+        String message = messageField != null
+                && ex.getValue(messageField) instanceof StringReference s ? s.value() : null;
+        // Point at the user's line, not the library line that threw.
+        int line = -1;
+        for (StackFrame frame : event.thread().frames()) {
+            if (!isLibrary(frame.location().declaringType().name())) {
+                line = frame.location().lineNumber();
+                break;
+            }
+        }
+        return new ExceptionInfo(ex.referenceType().name(), message, line);
+    }
+
+    /**
+     * JDI can report an exception as uncaught when native code handles it, so only
+     * trust the event if the program really ended with a failure status.
+     */
+    private static boolean exitedWithError(Process process) throws InterruptedException {
+        return process.waitFor(2, TimeUnit.SECONDS) && process.exitValue() != 0;
+    }
+
+    private static void record(StepRecorder recorder, StepEvent step, int stdoutLength) throws Exception {
         Serializer ser = new Serializer();
         ThreadReference thread = step.thread();
-
-        Map<String, Object> snap = new LinkedHashMap<>();
-        snap.put("line", step.location().lineNumber());
-        snap.put("method", step.location().method().name());
 
         List<Object> frames = new ArrayList<>();
         for (StackFrame frame : thread.frames()) {
@@ -260,10 +323,8 @@ public class Tracer {
             frames.add(fi);
         }
 
-        snap.put("frames", frames);
-        snap.put("heap", ser.heapForJson());
-        snap.put("stdout", stdoutSoFar);
-        return snap;
+        recorder.add(step.location().lineNumber(), step.location().method().name(),
+                frames, ser.heapForJson(), stdoutLength);
     }
 
     // ---- helpers ----
@@ -309,6 +370,12 @@ public class Tracer {
     private static String read(StringBuilder sink) {
         synchronized (sink) {
             return sink.toString();
+        }
+    }
+
+    private static int length(StringBuilder sink) {
+        synchronized (sink) {
+            return sink.length();
         }
     }
 
