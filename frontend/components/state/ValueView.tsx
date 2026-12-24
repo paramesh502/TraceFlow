@@ -86,7 +86,7 @@ function Prim({ type, value }: { type: string; value: unknown }) {
       </span>
     );
   }
-  if (type === "String") {
+  if (type === "String" || type === "StringBuilder" || type === "StringBuffer") {
     return <span className="rounded bg-surface px-2 py-0.5 text-xs text-emerald-300">&quot;{String(value)}&quot;</span>;
   }
   if (type === "char") {

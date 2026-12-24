@@ -31,8 +31,16 @@ export interface Step {
   line: number;
   method: string;
   frames: Frame[];
+  /** Absent when the backend predates static fields. */
+  statics?: ClassStatics[];
   heap: Record<string, HeapObject>;
   stdout: string;
+}
+
+/** Static fields of one of the user's classes. */
+export interface ClassStatics {
+  className: string;
+  fields: Record<string, Value>;
 }
 
 export interface Frame {

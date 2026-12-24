@@ -7,13 +7,14 @@
  * not copied.
  */
 
-import type { Frame, HeapObject, Step, TraceResponse } from "./types";
+import type { ClassStatics, Frame, HeapObject, Step, TraceResponse } from "./types";
 
 interface CompactStep {
   line: number;
   method: string;
   frames: Frame[];
   framesKept: number;
+  statics?: ClassStatics[]; // only when different from the previous step
   heapChanged: Record<string, HeapObject>;
   heapRemoved?: string[];
   stdoutLength: number;
@@ -28,6 +29,7 @@ export function expandTrace(wire: WireTrace): TraceResponse {
   const steps: Step[] = [];
   let heap: Record<string, HeapObject> = {};
   let frames: Frame[] = [];
+  let statics: ClassStatics[] = [];
 
   for (const s of wire.steps) {
     if (!("heapChanged" in s)) {
@@ -40,10 +42,12 @@ export function expandTrace(wire: WireTrace): TraceResponse {
       for (const id of removed) delete heap[id];
     }
     frames = [...s.frames, ...frames.slice(frames.length - s.framesKept)];
+    statics = s.statics ?? statics;
     steps.push({
       line: s.line,
       method: s.method,
       frames,
+      statics,
       heap,
       stdout: wire.stdout.slice(0, s.stdoutLength),
     });
