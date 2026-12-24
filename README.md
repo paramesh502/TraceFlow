@@ -43,12 +43,18 @@ Paste a full Java program with a `main` method, click **Run & Trace**, then play
 - **All variables** in each frame, rendered by type:
   - primitives, `String`, `boolean`, `char`
   - **arrays** (1-D and 2-D) as indexed boxes
-  - **HashMap / HashSet** as key→value tables
-  - **ArrayList / LinkedList / Stack / Queue / PriorityQueue** as element rows
+  - **HashMap / LinkedHashMap / TreeMap** as key→value tables, in iteration order
+  - **ArrayList / LinkedList / Stack / ArrayDeque / PriorityQueue**, **HashSet /
+    LinkedHashSet / TreeSet**, `List.of` and `Arrays.asList` as element rows
+  - **StringBuilder** as its text, **enums** by name, **Map.Entry** as key and value
   - **custom objects** as field tables
   - **linked lists** (objects with `next`) drawn as `1 → 2 → 3 → null`
   - **binary trees** (objects with `left`/`right`) drawn as a node/edge diagram
+- **Static fields** of your classes, such as memo tables and counters.
 - **Program output** (stdout) as it accumulates.
+
+You can paste a full program (the class with `main` can be anywhere in it) or just
+a few statements without a class.
 
 Bundled examples: Two Sum (HashMap), Fibonacci (recursion), Bubble Sort (array),
 Linked List reverse, Binary Search Tree.
@@ -79,6 +85,8 @@ TraceFlow/
     └── tracer/              Java JDI tracer (the engine)
         └── src/com/traceflow/
             ├── Tracer.java       compile → launch under JDI → single-step → emit JSON
+            ├── SourceFile.java   finds the main class, wraps class-less snippets
+            ├── StaticFields.java reads static fields of the user's classes
             ├── Serializer.java   JDI values → heap/variable JSON model
             ├── StepRecorder.java keeps only what changed at each step
             └── Json.java         tiny dependency-free JSON writer
@@ -145,6 +153,7 @@ Each step holds only **what changed since the previous step**:
 | `frames` | Stack frames that changed, top frame first |
 | `framesKept` | How many frames at the bottom of the previous stack are unchanged |
 | `heapChanged` | New or modified objects, by id |
+| `statics` | Static fields per class, in full, only when they differ from the previous step |
 | `heapRemoved` | Ids that are no longer reachable (omitted when empty) |
 | `stdoutLength` | How much of the top-level `stdout` had been printed |
 
@@ -295,7 +304,8 @@ cd frontend && npx tsc --noEmit && npm test && npm run build   # type-check, tes
 
 `test_api.py` covers the HTTP contract (validation, 429/503 mapping) with the
 tracer stubbed. `test_tracer.py` runs real Java through the JDI tracer: HashMap
-state, recursion depth, compile errors, uncaught exceptions, trace size, the output
+state, other collections, static fields, main-class detection, recursion depth,
+compile errors, uncaught exceptions, trace size, the output
 cap, the heap limit and the concurrency cap. `frontend/lib/trace.test.ts` covers
 rebuilding full steps and error messages. GitHub Actions runs both jobs on every push and pull request
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
