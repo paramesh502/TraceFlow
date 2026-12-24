@@ -18,7 +18,7 @@ export default function Home() {
   const [isLoading, setIsLoading] = useState(false);
 
   const steps = result?.ok ? result.steps : [];
-  const playback = usePlayback(steps.length);
+  const playback = usePlayback(steps.length, result);
 
   const runTrace = useCallback(async () => {
     setIsLoading(true);

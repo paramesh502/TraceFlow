@@ -5,8 +5,8 @@
  *
  * Owns the current step index and an auto-advancing timer. Exposes the controls
  * the PlaybackControls and Timeline components need (play/pause/next/prev/
- * restart/seek) plus playback speed. Resets to the first step whenever the
- * number of steps changes (i.e. a new visualization is loaded).
+ * restart/seek) plus playback speed. Resets to the first step whenever `source`
+ * changes identity (i.e. a new trace is loaded).
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -26,17 +26,20 @@ export interface Playback {
   setSpeed: (s: number) => void;
 }
 
-export function usePlayback(total: number): Playback {
+export function usePlayback(total: number, source: unknown): Playback {
   const [index, setIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Reset when a new visualization arrives.
-  useEffect(() => {
+  // Reset while rendering, not in an effect: otherwise the new trace would render
+  // once with the old index, which can be past its last step.
+  const [prevSource, setPrevSource] = useState(source);
+  if (source !== prevSource) {
+    setPrevSource(source);
     setIndex(0);
     setIsPlaying(false);
-  }, [total]);
+  }
 
   const clear = useCallback(() => {
     if (timer.current) {
