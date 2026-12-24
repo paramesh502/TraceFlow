@@ -61,12 +61,16 @@ def render_frame(frame: dict[str, Any], heap: dict[str, Any]) -> str:
 
 
 def render_state(step: dict[str, Any]) -> str:
-    """Render the whole call stack for a step, top frame first."""
+    """Render the whole call stack for a step, top frame first, then static fields."""
     heap = step.get("heap", {})
     frames = step.get("frames", [])
     if not frames:
         return "(no user frames at this step)"
-    return "\n".join("  " + render_frame(f, heap) for f in frames)
+    lines = ["  " + render_frame(f, heap) for f in frames]
+    for cls in step.get("statics") or []:
+        fields = ", ".join(f"{n}={render_value(v, heap)}" for n, v in cls.get("fields", {}).items())
+        lines.append(f"  static fields of {cls.get('className')}: {fields}")
+    return "\n".join(lines)
 
 
 def diff_top_frame(prev: dict[str, Any] | None, cur: dict[str, Any]) -> str:
