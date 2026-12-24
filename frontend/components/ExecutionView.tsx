@@ -1,6 +1,6 @@
 "use client";
 
-import type { TraceResponse } from "@/lib/types";
+import type { TraceResponse, UncaughtException } from "@/lib/types";
 import { CallStackView } from "./CallStackView";
 import { ExplainPanel } from "./ExplainPanel";
 
@@ -32,6 +32,12 @@ export function ExecutionView({ code, result, index, error, isLoading }: Executi
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto p-4">
+        {result?.ok && !error && !isLoading && result.exception && (
+          <Notice>{describeException(result.exception)}</Notice>
+        )}
+        {result?.ok && !error && !isLoading && result.truncated && (
+          <Notice>{TRUNCATED[result.truncatedReason ?? "unknown"]}</Notice>
+        )}
         {result?.ok && result.steps.length > 0 && (
           <div className="mb-4">
             <ExplainPanel
@@ -46,9 +52,29 @@ export function ExecutionView({ code, result, index, error, isLoading }: Executi
       </div>
 
       {result?.ok && (result.steps[index]?.stdout ?? result.stdout) && (
-        <OutputPanel text={result.steps[index]?.stdout ?? ""} truncated={result.truncated} />
+        <OutputPanel text={result.steps[index]?.stdout ?? ""} />
       )}
     </div>
+  );
+}
+
+const TRUNCATED = {
+  steps: "Tracing stopped at the step limit. Later steps are not shown.",
+  time: "Tracing stopped at the time limit. The program may have an infinite loop or be waiting for input.",
+  size: "Tracing stopped because the program's data grew too large. Try a smaller input.",
+  unknown: "Tracing stopped early. Later steps are not shown.",
+};
+
+function describeException({ type, message, line }: UncaughtException): string {
+  const where = line ? ` on line ${line}` : "";
+  return `The program stopped with ${type}${where}${message ? `: ${message}` : "."}`;
+}
+
+function Notice({ children }: { children: React.ReactNode }) {
+  return (
+    <p role="status" className="mb-4 rounded-lg border border-active/30 bg-active/5 px-3 py-2 text-xs text-slate-300">
+      {children}
+    </p>
   );
 }
 
@@ -108,13 +134,10 @@ function Body({ result, index, error, isLoading }: ExecutionViewProps) {
   return <CallStackView step={step} prevStep={prevStep} />;
 }
 
-function OutputPanel({ text, truncated }: { text: string; truncated: boolean }) {
+function OutputPanel({ text }: { text: string }) {
   return (
     <div className="border-t border-surface-border bg-surface-raised px-4 py-2">
-      <div className="mb-1 flex items-center justify-between">
-        <span className="text-[10px] uppercase tracking-wide text-slate-500">Output</span>
-        {truncated && <span className="text-[10px] text-active">trace truncated</span>}
-      </div>
+      <div className="mb-1 text-[10px] uppercase tracking-wide text-slate-500">Output</div>
       <pre className="max-h-24 overflow-auto whitespace-pre-wrap font-mono text-xs text-emerald-300">
         {text || " "}
       </pre>

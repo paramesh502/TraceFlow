@@ -1,5 +1,6 @@
 /**
- * Frontend mirror of the tracer output (`backend/tracer` + `schemas.py`).
+ * Frontend mirror of the tracer output (`backend/tracer` + `schemas.py`), after
+ * `trace.ts` has rebuilt full steps from the compact wire format.
  *
  * A trace is a list of per-line `Step` snapshots. Each step has the call stack
  * (`frames`) with local variables, and a `heap` of objects keyed by id. Values
@@ -12,9 +13,18 @@ export interface TraceResponse {
   steps: Step[];
   stdout: string;
   truncated: boolean;
+  truncatedReason?: "steps" | "time" | "size" | null;
+  exception?: UncaughtException | null;
   stepCount: number;
   error?: string | null;
   stage?: string | null;
+}
+
+/** The exception that ended the program, if any. */
+export interface UncaughtException {
+  type: string;
+  message: string | null;
+  line: number | null;
 }
 
 export interface Step {
