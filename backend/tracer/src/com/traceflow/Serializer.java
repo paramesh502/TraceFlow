@@ -32,14 +32,13 @@ final class Serializer {
     private static final int MAX_ELEMENTS = 200;     // per array/collection
     private static final int MAX_FIELDS = 40;        // per object
     private static final int MAX_HEAP_OBJECTS = 4000; // per step, safety bound
+    private static final int MAX_STEP_VALUES = 100_000; // per step, safety bound
     private static final int MAX_STRING = 200;
 
     /** Fresh per step: id -> serialized object map. */
     private final Map<Long, Map<String, Object>> heap = new LinkedHashMap<>();
 
-    Map<Long, Map<String, Object>> heap() {
-        return heap;
-    }
+    private int values = 0;
 
     /** Heap with long keys converted to strings, ready for JSON emission. */
     Map<String, Object> heapForJson() {
@@ -52,6 +51,7 @@ final class Serializer {
 
     /** Serialize a value, registering any referenced objects into the heap. */
     Map<String, Object> value(Value v) {
+        values++;
         if (v == null) return prim("null", null);
         if (v instanceof BooleanValue b) return prim("boolean", b.value());
         if (v instanceof ByteValue b) return prim("byte", (int) b.value());
@@ -76,10 +76,10 @@ final class Serializer {
 
     private Map<String, Object> refTo(ObjectReference obj) {
         long id = obj.uniqueID();
-        if (!heap.containsKey(id) && heap.size() < MAX_HEAP_OBJECTS) {
+        if (!heap.containsKey(id) && heap.size() < MAX_HEAP_OBJECTS && values < MAX_STEP_VALUES) {
             ensure(obj, id);
         }
-        Map<String, Object> ref = new LinkedHashMap<>();
+        Map<String, Object> ref = new LinkedHashMap<>(4); // sized to fit: created in bulk
         ref.put("kind", "ref");
         ref.put("id", id);
         return ref;
@@ -245,7 +245,7 @@ final class Serializer {
     }
 
     private static Map<String, Object> prim(String type, Object value) {
-        Map<String, Object> m = new LinkedHashMap<>();
+        Map<String, Object> m = new LinkedHashMap<>(4); // sized to fit: created in bulk
         m.put("kind", "prim");
         m.put("type", type);
         m.put("value", value);
