@@ -69,7 +69,7 @@ TraceFlow/
 │   │   ├── PlaybackControls.tsx  play / step / speed
 │   │   └── state/ValueView.tsx   recursive value renderer (arrays/maps/lists/trees)
 │   ├── hooks/usePlayback.ts
-│   └── lib/                  api client, shared types, samples
+│   └── lib/                  api client, trace expansion, shared types, samples
 │
 └── backend/                 FastAPI (Python) + Java tracer
     ├── app/
@@ -80,13 +80,14 @@ TraceFlow/
         └── src/com/traceflow/
             ├── Tracer.java       compile → launch under JDI → single-step → emit JSON
             ├── Serializer.java   JDI values → heap/variable JSON model
+            ├── StepRecorder.java keeps only what changed at each step
             └── Json.java         tiny dependency-free JSON writer
 ```
 
 **Pipeline:** the frontend POSTs code → FastAPI shells out to the Java tracer →
 the tracer compiles the code with `javac` (debug symbols), launches it under the
-**Java Debug Interface (JDI)**, single-steps every line, and serializes the call
-stack + heap at each step → FastAPI returns the JSON → the frontend animates it.
+**Java Debug Interface (JDI)**, single-steps every line, and records what
+changed in the call stack + heap at each step → FastAPI returns the JSON → the frontend animates it.
 
 > The tracer reads `java.util` collections *structurally* (via their internal
 > fields) rather than by invoking methods on the debuggee, which keeps stepping
@@ -104,7 +105,7 @@ Request:
 { "code": "public class Main { ... }", "language": "java" }
 ```
 
-Success response:
+Success response (one step of the Two Sum sample shown):
 ```json
 {
   "ok": true,
@@ -116,34 +117,54 @@ Success response:
     {
       "line": 6,
       "method": "twoSum",
-      "stdout": "",
       "frames": [
         { "className": "TwoSum", "method": "twoSum", "line": 6,
           "locals": {
             "nums": { "kind": "ref", "id": 38 },
             "target": { "kind": "prim", "type": "int", "value": 9 },
+            "map": { "kind": "ref", "id": 40 },
             "i": { "kind": "prim", "type": "int", "value": 0 }
           } }
       ],
-      "heap": {
-        "38": { "kind": "array", "type": "int[]", "length": 4,
-                "elements": [ { "kind": "prim", "type": "int", "value": 2 }, ... ] },
+      "framesKept": 1,
+      "heapChanged": {
         "40": { "kind": "map", "type": "HashMap",
                 "entries": [ [ {"kind":"prim","type":"int","value":2},
                                {"kind":"prim","type":"int","value":0} ] ] }
-      }
+      },
+      "stdoutLength": 0
     }
   ]
 }
 ```
 
-Compile/runtime problem (still HTTP 200 — it's the user's code, not a server error):
+Each step holds only **what changed since the previous step**:
+
+| Field | Meaning |
+| ----- | ------- |
+| `frames` | Stack frames that changed, top frame first |
+| `framesKept` | How many frames at the bottom of the previous stack are unchanged |
+| `heapChanged` | New or modified objects, by id |
+| `heapRemoved` | Ids that are no longer reachable (omitted when empty) |
+| `stdoutLength` | How much of the top-level `stdout` had been printed |
+
+`frontend/lib/trace.ts` rebuilds full steps from this. It also accepts the older
+format with a complete `heap` in every step, so the frontend and backend can be
+deployed separately.
+
+Two optional top-level fields say how the run ended:
+
+- `exception`: `{ "type", "message", "line" }` when an uncaught exception ended the
+  program. The steps up to that point are still returned.
+- `truncatedReason`: `"steps"`, `"time"` or `"size"` when `truncated` is true.
+
+Code that could not be traced (still HTTP 200 — it's the user's code, not a server error):
 ```json
 { "ok": false, "stage": "compile", "error": "Compilation failed:\n  line 4: ..." }
 ```
 
 A `Value` is either `{"kind":"prim","type":...,"value":...}` or
-`{"kind":"ref","id":<n>}` pointing into `heap`. Full shapes: `frontend/lib/types.ts`.
+`{"kind":"ref","id":<n>}` pointing to a heap object by id. Full shapes: `frontend/lib/types.ts`.
 
 ### `POST /api/explain`
 
@@ -188,7 +209,7 @@ provider error degrades gracefully to the rule-based output.
 - **JDK 17+** (`java` and `javac` on PATH) — the tracer needs the compiler and
   the Java Debug Interface. Tested on JDK 25.
 - **Python 3.11+** (tested on 3.14)
-- **Node.js 18+** and npm
+- **Node.js 18+** and npm (22.18+ to run the frontend tests)
 
 ### 1. Backend
 ```bash
@@ -252,6 +273,7 @@ The backend compiles and runs **arbitrary user-submitted Java**. Built-in limits
 | Steps / wall clock | 1,500 steps / 12 s per trace | `Tracer.java` |
 | Traced program heap | `-Xmx128m` (runaway allocation ends in `OutOfMemoryError`) | `Tracer.java` |
 | Captured output | 10,000 characters, then `[output truncated]` | `Tracer.java` |
+| Trace size | About 300,000 recorded values; tracing then stops early | `StepRecorder.java` |
 | Tracer JVM heap | `-Xmx256m` | `tracer_runner.py` |
 | Concurrent traces | 2 by default (`TRACEFLOW_MAX_CONCURRENT_TRACES`); extra requests wait up to 10 s, then get HTTP 429 | `tracer_runner.py` |
 
@@ -268,13 +290,14 @@ outbound network, a read-only filesystem except `/tmp`, and CPU/memory limits
 
 ```bash
 cd backend && pip install -r requirements-dev.txt && pytest   # API + tracer tests
-cd frontend && npx tsc --noEmit && npm run build               # type-check + build
+cd frontend && npx tsc --noEmit && npm test && npm run build   # type-check, tests, build
 ```
 
 `test_api.py` covers the HTTP contract (validation, 429/503 mapping) with the
 tracer stubbed. `test_tracer.py` runs real Java through the JDI tracer: HashMap
-state, recursion depth, compile errors, the output cap, the heap limit and the
-concurrency cap. GitHub Actions runs both jobs on every push and pull request
+state, recursion depth, compile errors, uncaught exceptions, trace size, the output
+cap, the heap limit and the concurrency cap. `frontend/lib/trace.test.ts` covers
+rebuilding full steps and error messages. GitHub Actions runs both jobs on every push and pull request
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ---
